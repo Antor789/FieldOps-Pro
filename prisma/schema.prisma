@@ -1,0 +1,450 @@
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [postgis]
+}
+
+enum TenantTier {
+  STANDARD
+  PRO
+  ENTERPRISE
+}
+
+enum UserRole {
+  SUPER_ADMIN
+  COMPANY_ADMIN
+  MANAGER
+  DISPATCHER
+  TECHNICIAN
+  ACCOUNTANT
+  CUSTOMER
+}
+
+enum DutyStatus {
+  ONLINE
+  BUSY
+  ON_BREAK
+  OFFLINE
+}
+
+enum WorkOrderPriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+  EMERGENCY
+}
+
+enum WorkOrderStatus {
+  PENDING
+  ASSIGNED
+  EN_ROUTE
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  UNPAID
+  PAID_BKASH
+  PAID_NAGAD
+  PAID_UPAY
+  PAID_SSLCOMMERZ
+  PAID_CASH
+}
+
+enum ShiftType {
+  MORNING
+  EVENING
+  NIGHT
+  RAMADAN_SPECIAL
+  ON_CALL
+  OFF
+}
+
+enum ContractStatus {
+  DRAFT
+  ACTIVE
+  EXPIRING_SOON
+  EXPIRED
+  RENEWED
+  TERMINATED
+}
+
+enum QuotationStatus {
+  DRAFT
+  SENT
+  VIEWED
+  APPROVED
+  REJECTED
+  CONVERTED
+}
+
+// 1. MULTI-TENANT WHITE-LABEL CONFIGURATION
+model Tenant {
+  id               String      @id @default(uuid())
+  name             String
+  domain           String      @unique
+  tier             TenantTier  @default(PRO)
+  primaryColor     String      @default("#4F46E5")
+  logoUrl          String?
+  nbrBinNumber     String?     // e.g. "002938102-0101" for Mushak 6.3 VAT
+  maxTechnicians   Int         @default(50)
+  smsSenderId      String?     // Greenweb BD masking/non-masking ID
+  bkashMerchantNo  String?
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  users            User[]
+  technicians      Technician[]
+  customers        Customer[]
+  sites            Site[]
+  workOrders       WorkOrder[]
+  quotations       Quotation[]
+  contracts        Contract[]
+  shifts           Shift[]
+  routes           RoutePlan[]
+  inventoryItems   InventoryItem[]
+  feedbacks        Feedback[]
+  auditLogs        AuditLog[]
+}
+
+// 2. USERS, AUTHENTICATION & 2FA
+model User {
+  id                 String    @id @default(uuid())
+  tenantId           String
+  tenant             Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  email              String    @unique
+  phone              String    @unique // Normalized BD format: 01XXXXXXXXX
+  passwordHash       String
+  firstName          String
+  lastName           String
+  role               UserRole  @default(DISPATCHER)
+  isTwoFactorEnabled Boolean   @default(false)
+  twoFactorSecret    String?
+  backupCodes        String[]
+  failedAttempts     Int       @default(0)
+  lockoutUntil       DateTime?
+  lastLoginAt        DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  technicianProfile  Technician?
+  auditLogs          AuditLog[]
+
+  @@index([tenantId, role])
+}
+
+// 3. FIELD TECHNICIANS & LIVE TELEMETRY
+model Technician {
+  id                   String      @id @default(uuid())
+  tenantId             String
+  tenant               Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  userId               String      @unique
+  user                 User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  skills               String[]    // e.g. ["HVAC_MAINTENANCE", "FIBER_SPLICING", "HIGH_VOLTAGE"]
+  vehicleType          String      // e.g. "Response Van #104", "Motorbike Unit #02"
+  vehicleParts         String[]
+  dutyStatus           DutyStatus  @default(OFFLINE)
+  batteryLevel         Int         @default(100)
+  networkStatus        String      @default("ONLINE_4G")
+  latitude             Float       @default(23.7925)
+  longitude            Float       @default(90.4078)
+  currentLandmark      String?
+  lastPingAt           DateTime    @default(now())
+  activeWorkOrderCount Int         @default(0)
+  maxCapacity          Int         @default(5)
+  hourlyRateBDT        Float       @default(250) // Used for 1.5x Labor Law Overtime calculation
+
+  workOrders           WorkOrder[]
+  shifts               Shift[]
+  leaves               LeaveRequest[]
+  telemetryLogs        TelemetryLog[]
+  routePlans           RoutePlan[]
+
+  @@index([tenantId, dutyStatus])
+}
+
+model TelemetryLog {
+  id             String     @id @default(uuid())
+  tenantId       String
+  technicianId   String
+  technician     Technician @relation(fields: [technicianId], references: [id], onDelete: Cascade)
+  latitude       Float
+  longitude      Float
+  speedKmh       Float      @default(0)
+  headingDegrees Float      @default(0)
+  batteryLevel   Int
+  networkSignal  String?
+  recordedAt     DateTime   @default(now())
+
+  @@index([technicianId, recordedAt(sort: Desc)])
+}
+
+// 4. CUSTOMERS & SERVICE SITES
+model Customer {
+  id           String      @id @default(uuid())
+  tenantId     String
+  tenant       Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name         String
+  nameBn       String?
+  email        String?
+  phoneBd      String      // e.g. 01711XXXXXX
+  nbrBin       String?
+  address      String
+  division     String      @default("Dhaka")
+  createdAt    DateTime    @default(now())
+
+  sites        Site[]
+  workOrders   WorkOrder[]
+  quotations   Quotation[]
+  contracts    Contract[]
+  feedbacks    Feedback[]
+
+  @@index([tenantId, phoneBd])
+}
+
+model Site {
+  id                   String      @id @default(uuid())
+  tenantId             String
+  tenant               Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customerId           String
+  customer             Customer    @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  siteName             String
+  addressLine          String
+  division             String      @default("Dhaka")
+  district             String      @default("Dhaka")
+  thanaUpazila         String      @default("Gulshan")
+  landmark             String?
+  latitude             Float
+  longitude            Float
+  geofenceRadiusMeters Int         @default(150)
+
+  workOrders           WorkOrder[]
+}
+
+// 5. WORK ORDERS, SLA DISPATCH & PROOF OF WORK
+model WorkOrder {
+  id                   String            @id @default(uuid())
+  workOrderNumber      String            @unique // e.g. "WO-9045"
+  trackingToken        String            @unique @default(cuid())
+  tenantId             String
+  tenant               Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customerId           String
+  customer             Customer          @relation(fields: [customerId], references: [id])
+  siteId               String
+  site                 Site              @relation(fields: [siteId], references: [id])
+  assignedTechnicianId String?
+  assignedTechnician   Technician?       @relation(fields: [assignedTechnicianId], references: [id])
+  contractId           String?
+  contract             Contract?         @relation(fields: [contractId], references: [id])
+
+  title                String
+  description          String
+  priority             WorkOrderPriority @default(HIGH)
+  status               WorkOrderStatus   @default(PENDING)
+  requiredSkills       String[]
+  requiredParts        String[]
+  estimatedDurationMin Int               @default(60)
+  slaDeadline          DateTime
+  pricingEstimatedBDT  Float
+  vatAmountBDT         Float             @default(0) // 15% NBR VAT
+  paymentStatus        PaymentStatus     @default(UNPAID)
+  paymentTrxId         String?
+  paidAt               DateTime?
+
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+
+  proofOfWork          ProofOfWork?
+  feedback             Feedback?
+
+  @@index([tenantId, status, priority])
+  @@index([assignedTechnicianId, status])
+}
+
+model ProofOfWork {
+  id                 String    @id @default(uuid())
+  workOrderId        String    @unique
+  workOrder          WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  signatureDataUrl   String?   // Client digital signature base64/S3 URL
+  photoUrls          String[]
+  checklistJson      Json      // Completed inspection items
+  checkinLat         Float
+  checkinLng         Float
+  checkinAt          DateTime  @default(now())
+  checkoutAt         DateTime?
+}
+
+// 6. RECURRING MAINTENANCE & AMC CONTRACTS
+model Contract {
+  id                  String         @id @default(uuid())
+  contractNumber      String         @unique // e.g. "AMC-2026-001"
+  tenantId            String
+  tenant              Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customerId          String
+  customer            Customer       @relation(fields: [customerId], references: [id])
+  title               String
+  industryCategory    String         // HVAC, GENERATOR, LIFT, FIRE_SAFETY, ISP
+  status              ContractStatus @default(ACTIVE)
+  frequency           String         // MONTHLY, QUARTERLY, BI_ANNUAL
+  startDate           DateTime
+  endDate             DateTime
+  nextScheduledDate   DateTime
+  annualValueBDT      Float
+  slaResponseMins     Int            @default(120)
+  coveredAssetsJson   Json           // List of chillers, lifts, or generators covered
+  autoRenew           Boolean        @default(true)
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+
+  workOrders          WorkOrder[]
+
+  @@index([tenantId, status, nextScheduledDate])
+}
+
+// 7. QUOTATIONS & BDT ESTIMATES (15% NBR VAT)
+model Quotation {
+  id                      String          @id @default(uuid())
+  quotationNumber         String          @unique // e.g. "QT-2026-001"
+  tenantId                String
+  tenant                  Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customerId              String
+  customer                Customer        @relation(fields: [customerId], references: [id])
+  status                  QuotationStatus @default(DRAFT)
+  issueDate               DateTime        @default(now())
+  validUntil              DateTime
+  sectionsJson            Json            // Line items grouped by section
+  subtotalBDT             Float
+  discountType            String          @default("percentage")
+  discountValue           Float           @default(0)
+  discountAmountBDT       Float           @default(0)
+  includeVat              Boolean         @default(true)
+  vatRate                 Float           @default(0.15) // 15% NBR Standard
+  vatAmountBDT            Float
+  totalBDT                Float
+  clientSignatureUrl      String?
+  approvedAt              DateTime?
+  rejectedAt              DateTime?
+  rejectionReason         String?
+  convertedToWorkOrderId  String?
+  notes                   String?
+  terms                   String?
+  createdAt               DateTime        @default(now())
+  updatedAt               DateTime        @updatedAt
+
+  @@index([tenantId, status])
+}
+
+// 8. BANGLADESH SHIFT, RAMADAN & 1.5x OVERTIME ROSTER
+model Shift {
+  id             String     @id @default(uuid())
+  tenantId       String
+  tenant         Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  technicianId   String
+  technician     Technician @relation(fields: [technicianId], references: [id], onDelete: Cascade)
+  date           DateTime   @db.Date
+  shiftType      ShiftType  @default(MORNING)
+  startTime      String     // e.g. "08:00" or Ramadan "09:00"
+  endTime        String     // e.g. "17:00" or Ramadan "15:30"
+  zone           String     @default("Dhaka North")
+  regularHours   Float      @default(8.0)
+  overtimeHours  Float      @default(0.0) // Paid at 1.5x hourlyRateBDT per BD Labor Act 2006 Sec 108
+  isGovtHoliday  Boolean    @default(false)
+  notes          String?
+  createdAt      DateTime   @default(now())
+
+  @@unique([technicianId, date])
+  @@index([tenantId, date])
+}
+
+model LeaveRequest {
+  id             String     @id @default(uuid())
+  tenantId       String
+  technicianId   String
+  technician     Technician @relation(fields: [technicianId], references: [id], onDelete: Cascade)
+  leaveType      String     // CASUAL, SICK, ANNUAL, FESTIVAL_EID
+  startDate      DateTime   @db.Date
+  endDate        DateTime   @db.Date
+  reason         String
+  status         String     @default("PENDING") // PENDING, APPROVED, REJECTED
+  createdAt      DateTime   @default(now())
+}
+
+// 9. DHAKA ROUTE OPTIMIZER (TSP AI)
+model RoutePlan {
+  id                  String     @id @default(uuid())
+  tenantId            String
+  tenant              Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  technicianId        String
+  technician          Technician @relation(fields: [technicianId], references: [id])
+  routeDate           DateTime   @db.Date
+  isOptimized         Boolean    @default(false)
+  stopsJson           Json       // Ordered RouteStop[] array
+  totalDistanceKm     Float
+  totalTimeMins       Int
+  savedDistanceKm     Float      @default(0)
+  savedTimeMins       Int        @default(0)
+  savedFuelBDT        Float      @default(0)
+  sharedLink          String?
+  createdAt           DateTime   @default(now())
+
+  @@index([tenantId, routeDate])
+}
+
+// 10. BILINGUAL CUSTOMER FEEDBACK & NPS
+model Feedback {
+  id             String    @id @default(uuid())
+  tenantId       String
+  tenant         Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  workOrderId    String    @unique
+  workOrder      WorkOrder @relation(fields: [workOrderId], references: [id])
+  customerId     String
+  customer       Customer  @relation(fields: [customerId], references: [id])
+  npsScore       Int       // 0 to 10 (9-10 Promoter, 7-8 Passive, 0-6 Detractor)
+  starRating     Int       // 1 to 5
+  commentBn      String?
+  commentEn      String?
+  submittedLang  String    @default("bn")
+  createdAt      DateTime  @default(now())
+
+  @@index([tenantId, npsScore])
+}
+
+// 11. INVENTORY & AUDIT TRAIL
+model InventoryItem {
+  id                  String   @id @default(uuid())
+  tenantId            String
+  tenant              Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sku                 String   @unique
+  name                String
+  category            String
+  quantityInWarehouse Int      @default(0)
+  reorderPoint        Int      @default(5)
+  unitPriceBDT        Float
+  updatedAt           DateTime @updatedAt
+}
+
+model AuditLog {
+  id             String   @id @default(uuid())
+  tenantId       String
+  tenant         Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  userId         String?
+  user           User?    @relation(fields: [userId], references: [id])
+  action         String
+  category       String
+  severity       String   @default("info")
+  resourceType   String
+  resourceId     String
+  description    String
+  descriptionBn  String?
+  metadataJson   Json
+  createdAt      DateTime @default(now())
+
+  @@index([tenantId, createdAt(sort: Desc)])
+}
